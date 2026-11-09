@@ -23,6 +23,7 @@ export type Roster = Partial<Record<Role, string>>
 export type DelegationStatus = 'queued' | 'running' | 'settling' | 'done' | 'blocked' | 'question' | 'overdue' | 'unknown' | 'failed' | 'interrupted' | 'stopped' | 'planned'
 export type Facts = { files: string[]; commands: { command: string; failed: boolean }[]; verify?: { command: string; ok: boolean; output: string }; violations: string[]; stillRunning?: string[]; servicesLeft?: string[] }
 export type Delegation = { id: string; lead: string; agent: string; role?: Role; task: string; doneWhen: string; context?: string; status: DelegationStatus; series?: string; phase?: number; phases?: number; report?: string; facts?: Facts; handoff?: string; rounds?: number; verified?: boolean; snapshots?: { path: string; before: string; after: string }[]; undone?: boolean; startedAt?: string; resuming?: boolean; added?: string[]; answers?: { question: string; answer: string; by: string }[] }
+/** A delegate's STATUS: question that the lead could not settle. `itemId` only appears in records from earlier versions. */
 export type UserQuestion = { id: string; from: string; delegation?: string; question: string; itemId?: string }
 export type Violation = { id: string; agent: string; files: string[]; before: { path: string; tree: string }[]; undone?: boolean; allowed?: boolean }
 
@@ -147,6 +148,12 @@ const BACKGROUND_GRACE_MS = 2_000
 const ACTIVITY_WINDOW = 200
 
 const NARRATE = 'Before each step, say in one short line what you are doing or what you just found.'
+/** Messages that reach a delegate mid-task get an answer at once, so the sender knows they landed. */
+const ACKNOWLEDGE = 'If the user or the lead messages you while you work, reply first with one short line saying how you will act on it, then carry on.'
+/** A phase task written as "Phase 2: ..." loses the prefix; Canopy numbers phases itself. */
+const phaseTask = (task: string) => task.replace(/^\s*phase\s*\d+\s*(of\s*\d+\s*)?[:.)\-–—]\s*/i, '')
+/** The lead's words to a delegate, marked so the delegate and the chat can tell them from the user's. */
+export const fromLead = (lead: string, text: string) => `Message from ${lead} (the lead): ${text}`
 const SAID_DELEGATE = /\b(hand(ing)?( it| this| that)? (off|over)|delegat(e|ing)|pass(ing)? (it|this) to)\b/i
 
 /** The tools every provider's CLI can call. `caller` carries which chat and agent is calling. */
@@ -205,7 +212,7 @@ export function groupTools(handle: (caller: string, name: string, args: Record<s
   ]
 }
 
-type Turn = { agent: string; entry: number; started: boolean; delegation?: string; itemsAtStart: number; before: { path: string; tree: string; outsideLane?: boolean }[]; processes: Set<number>; stopped?: boolean; overlapped?: boolean }
+type Turn = { agent: string; entry: number; started: boolean; delegation?: string; internal?: boolean; itemsAtStart: number; before: { path: string; tree: string; outsideLane?: boolean }[]; processes: Set<number>; stopped?: boolean; overlapped?: boolean }
 
 const isBusy = (status: SessionStatus) => status === 'running' || status === 'needs-input'
 
@@ -414,12 +421,17 @@ export class GroupChat implements Disposable {
   }
 
   /** Drops a delegate that has not started. */
-  cancelDelegation(id: string): void {
+  /** Cancels a task that has not started, or a planned phase. One that never ran leaves the chat entirely. */
+  cancelDelegation(id: string, restOfPlan = false): void {
     const delegation = this.record.delegations.find((candidate) => candidate.id === id)
-    if (delegation?.status !== 'queued') return
-    delegation.status = 'stopped'
-    this.record.queue = this.record.queue.filter((message) => message.delegation !== id)
-    this.ledger.append({ from: 'user', text: `Cancelled ${delegation.agent}'s task before it started: ${delegation.task}` })
+    if (delegation?.status !== 'queued' && delegation?.status !== 'planned') return
+    const dropped = restOfPlan ? this.seriesOf(delegation).filter((phase) => phase.status === 'planned' || (phase === delegation && phase.status === 'queued')) : [delegation]
+    for (const each of dropped) {
+      this.record.queue = this.record.queue.filter((message) => message.delegation !== each.id)
+      if (each.startedAt) each.status = 'stopped'
+      else this.record.delegations = this.record.delegations.filter((candidate) => candidate !== each)
+    }
+    this.ledger.append({ from: 'user', text: `Discarded ${delegation.agent}'s ${dropped.length === 1 ? 'task' : `${dropped.length} planned phases`} before ${dropped.length === 1 ? 'it' : 'they'} started: ${dropped.map((each) => each.task).join('; ')}` })
     this.save()
     this.changed()
   }
@@ -495,7 +507,7 @@ export class GroupChat implements Disposable {
     if (phases.length > 1) {
       const series = randomUUID()
       for (const [index, phase] of phases.entries()) {
-        this.record.delegations.push({ id: randomUUID(), ...base, task: phase.task, doneWhen: String(phase.doneWhen ?? ''), status: index === 0 ? 'queued' : 'planned', series, phase: index + 1, phases: phases.length })
+        this.record.delegations.push({ id: randomUUID(), ...base, task: phaseTask(phase.task), doneWhen: String(phase.doneWhen ?? ''), status: index === 0 ? 'queued' : 'planned', series, phase: index + 1, phases: phases.length })
       }
     } else {
       this.record.delegations.push({ id: randomUUID(), ...base, task: String(phases[0]?.task ?? args.task ?? ''), doneWhen: String(phases[0]?.doneWhen ?? args.doneWhen ?? ''), status: 'queued' })
@@ -539,15 +551,10 @@ export class GroupChat implements Disposable {
     if (!question) return
     this.record.userQuestions = this.record.userQuestions.filter((candidate) => candidate.id !== id)
     this.ledger.append({ from: 'user', to: question.from, text: `Answer to "${question.question}": ${answer}` })
-    if (question.itemId) {
-      const item = this.deps.manager.item(this.record.members[question.from], question.itemId)
-      if (item?.kind === 'question') this.answer(question.from, question.itemId, { kind: 'answers', answers: item.questions.map((asked) => ({ questionId: asked.id, optionIds: [], other: answer })) })
-    } else {
-      const delegation = this.record.delegations.find((candidate) => candidate.id === question.delegation)
-      if (delegation) this.recordAnswer(delegation, answer, 'user')
-      if (delegation) this.resumeDelegate(delegation, `The user answered your question: ${answer}\nCarry on. End with a STATUS line as before.`)
-      else this.record.queue.unshift({ id: randomUUID(), target: question.from, text: answer })
-    }
+    const delegation = this.record.delegations.find((candidate) => candidate.id === question.delegation)
+    if (delegation) this.recordAnswer(delegation, answer, 'user')
+    if (delegation) this.resumeDelegate(delegation, `The user answered your question: ${answer}\nCarry on. End with a STATUS line as before.`)
+    else this.record.queue.unshift({ id: randomUUID(), target: question.from, text: answer })
     this.save()
     this.changed()
     void this.pump()
@@ -558,8 +565,17 @@ export class GroupChat implements Disposable {
     // More instructions reopen the delegate's latest task, so its next reply is tracked and reported like the first.
     const delegation = [...this.record.delegations].reverse().find((candidate) => candidate.agent === agent && candidate.status !== 'planned')
     const reopen = delegation && !delegation.undone && !['running', 'settling', 'queued'].includes(delegation.status) ? delegation : undefined
+    const message: QueuedMessage = { id: randomUUID(), target: agent, text: fromLead(this.record.lead, text), internal: true, ...(reopen ? { delegation: reopen.id } : {}) }
+    // A delegate at work gets it now, like a message from the user; an idle one starts on it.
+    if (this.running.has(agent)) {
+      void this.deliver(message).then(() => {
+        this.save()
+        this.changed()
+      })
+      return `Sent to ${agent}, which is working and will see it now.`
+    }
     if (reopen) reopen.status = 'queued'
-    this.record.queue.push({ id: randomUUID(), target: agent, text, internal: true, ...(reopen ? { delegation: reopen.id } : {}) })
+    this.record.queue.push(message)
     this.save()
     this.changed()
     return `Sent to ${agent}. End your turn now.`
@@ -690,11 +706,11 @@ export class GroupChat implements Disposable {
 
   private leadBrief(agent: string): string {
     const writer = this.record.roster.implement
-    return `You lead a group chat of coding agents run by Canopy, and you own the work you hand out. Roster: ${this.rosterText()}. You own the research and the plan: before handing out implementation, find out what the change needs (yourself, or by delegating research), then pass your findings and a concrete plan in the delegate tool's context, so the implementer goes straight to the change. For a plan with several phases, pass them as phases: they are handed over one at a time, which keeps each delegate on track. Give every delegate the context its role needs, and answer its questions from what you know.${writer && this.enforcing && writer !== agent ? ` Only ${writer} may edit code; you are read-only${this.record.laneId ? ", except for the lane's plan.md and notes.md" : ''}.` : ''} When work belongs to another agent, call the delegate tool from the canopy MCP server with its role, without asking the user, then end your turn. Reports start your next turn: read them, judge them against what Canopy recorded, and decide what happens next.`
+    return `You lead a group chat of coding agents run by Canopy, and you own the work you hand out. Roster: ${this.rosterText()}. You own the research and the plan: before handing out implementation, find out what the change needs (yourself, or by delegating research), then pass your findings and a concrete plan in the delegate tool's context, so the implementer goes straight to the change. For a plan with several phases, pass them as phases: they are handed over one at a time, which keeps each delegate on track. Give every delegate the context its role needs, and answer its questions from what you know.${writer && this.enforcing && writer !== agent ? ` Only ${writer} may edit code; you are read-only${this.record.laneId ? ", except for the lane's plan.md and notes.md" : ''}.` : ''} When work belongs to another agent, call the delegate tool from the canopy MCP server with its role, without asking the user, then end your turn. Reports start your next turn: read them, judge them against what Canopy recorded, and decide what happens next. When the user messages you while delegates work, answer at once in a line or two, and pass instructions on with message_delegate.`
   }
 
   private delegationText(delegation: Delegation): string {
-    return `You are ${delegation.agent}, delegated this by ${delegation.lead} in a group chat run by Canopy${delegation.role ? `, in the ${delegation.role} role` : ''}.\nTask: ${delegation.phase ? `Phase ${delegation.phase} of ${delegation.phases}: ` : ''}${delegation.task}${delegation.phase ? `\nDo only this phase. The whole plan, for reference: ${this.seriesOf(delegation).map((phase) => `${phase.phase}. ${phase.task}`).join(' ')}` : ''}${this.previousPhase(delegation)}${delegation.doneWhen ? `\nDone when: ${delegation.doneWhen}` : ''}${delegation.context ? `\n\nContext from ${delegation.lead}:\n${delegation.context}` : ''}\n\n${GUIDE[delegation.role ?? 'other']}\n${NARRATE}\nWhen you stop, end your reply with one line: STATUS: done, STATUS: blocked, or STATUS: question, followed by the reason or question. Only say done for what you actually did and checked. If your sandbox cannot run git commit, use the commit_work tool from the canopy MCP server.`
+    return `You are ${delegation.agent}, delegated this by ${delegation.lead} in a group chat run by Canopy${delegation.role ? `, in the ${delegation.role} role` : ''}.\nTask: ${delegation.phase ? `Phase ${delegation.phase} of ${delegation.phases}: ` : ''}${delegation.task}${delegation.phase ? `\nDo only this phase. The whole plan, for reference: ${this.seriesOf(delegation).map((phase) => `${phase.phase}. ${phase.task}`).join(' ')}` : ''}${this.previousPhase(delegation)}${delegation.doneWhen ? `\nDone when: ${delegation.doneWhen}` : ''}${delegation.context ? `\n\nContext from ${delegation.lead}:\n${delegation.context}` : ''}\n\n${GUIDE[delegation.role ?? 'other']}\n${NARRATE}\n${ACKNOWLEDGE}\nWhen you stop, end your reply with one line: STATUS: done, STATUS: blocked, or STATUS: question, followed by the reason or question. Only say done for what you actually did and checked. If your sandbox cannot run git commit, use the commit_work tool from the canopy MCP server.`
   }
 
   /** The manager's `decorate` hook for one member: what this agent missed, ahead of what it is told. */
@@ -754,7 +770,7 @@ export class GroupChat implements Disposable {
     // Changes made while another agent also worked cannot be told apart, so neither turn flags the other's writes.
     const others = [...this.running.values()]
     for (const other of others) other.overlapped = true
-    this.running.set(next.target, { agent: next.target, entry: entry.seq, started: false, ...(delegation ? { delegation: delegation.id } : {}), itemsAtStart: this.latest.get(next.target)?.length ?? 0, before: this.snapshot(), processes, ...(others.length > 0 ? { overlapped: true } : {}) })
+    this.running.set(next.target, { agent: next.target, entry: entry.seq, started: false, ...(delegation ? { delegation: delegation.id } : {}), ...(next.internal ? { internal: true } : {}), itemsAtStart: this.latest.get(next.target)?.length ?? 0, before: this.snapshot(), processes, ...(others.length > 0 ? { overlapped: true } : {}) })
     await this.applyRole(next.target, sessionId)
     this.save()
     this.changed()
@@ -808,7 +824,6 @@ export class GroupChat implements Disposable {
       this.save()
       this.changed()
     }
-    if (item.kind === 'question' && !item.resolved) this.routeQuestion(agent, item)
     const key = `${agent}:${item.id}`
     if (!this.seenItems.has(key)) {
       this.seenItems.add(key)
@@ -822,14 +837,6 @@ export class GroupChat implements Disposable {
     }
     const delegation = this.owners.get(key)
     this.events.fire({ type: 'item', agent, item, ...(delegation ? { delegation } : {}) })
-  }
-
-  /** A provider's own question tool leaves the agent paused. The lead may answer from the chat; otherwise it comes to the user. */
-  private routeQuestion(agent: string, item: Extract<SessionItem, { kind: 'question' }>): void {
-    if (this.record.userQuestions.some((question) => question.itemId === item.id)) return
-    this.record.userQuestions.push({ id: randomUUID(), from: agent, itemId: item.id, question: item.questions.map((question) => question.question).join(' ') })
-    this.save()
-    this.changed()
   }
 
   private onStatus(agent: string, status: SessionStatus): void {
@@ -873,7 +880,8 @@ export class GroupChat implements Disposable {
       await this.finishDelegation(delegation, agent, status, reply ?? '', current, violation)
     }
     this.running.delete(agent)
-    if (!delegation) this.afterLeadTurn(agent, reply ?? '')
+    // Only a turn the user started can promise a handoff; reports and notes from Canopy cannot.
+    if (!delegation && !current.internal) this.afterLeadTurn(agent, reply ?? '')
     // New work the lead asked for goes first, in the order it was asked.
     const pending = this.record.delegations.filter((candidate) => candidate.status === 'queued' && !this.record.queue.some((message) => message.delegation === candidate.id))
     if (pending.length > 0) {
@@ -965,6 +973,7 @@ export class GroupChat implements Disposable {
     const passed = delegation.status === 'done' && delegation.facts?.verify?.ok !== false && !delegation.facts?.violations.length
     if (next && passed) {
       next.status = 'queued'
+      this.record.queue.push({ id: randomUUID(), target: delegation.lead, internal: true, text: `Phase ${delegation.phase} of ${delegation.phases} passed its checks, and phase ${next.phase} has already started. Tell the user in one line what this phase did. Do not delegate again or repeat the report.\n\n${this.reportText(delegation)}` })
       return
     }
     this.record.queue.unshift({ id: randomUUID(), target: delegation.lead, internal: true, text: this.reportText(delegation), reportOf: delegation.id })
@@ -1106,6 +1115,8 @@ export class GroupChats implements Disposable {
       const path = join(deps.dir, id, 'record.json')
       if (!existsSync(path)) continue
       const record = { questionsTo: 'lead', userQuestions: [], ...JSON.parse(readFileSync(path, 'utf8')) } as GroupRecord
+      // Copies of an agent's own question, from earlier versions: the question itself already shows in the chat.
+      record.userQuestions = record.userQuestions.filter((question) => !question.itemId)
       const chat = new GroupChat(deps, record)
       this.chats.set(id, chat)
       chat.resumeAfterRestart()

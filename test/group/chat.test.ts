@@ -598,9 +598,12 @@ describe('delegation', () => {
     await until(() => codex[0].prompts.length === 2)
     expect(texts(codex[0]).at(-1)).toContain('Phase 2 of 2: Stream the CSV')
     expect(texts(codex[0]).at(-1)).toContain('Phase 1 report from codex:\nCursor added.')
-    expect(texts(claude[0])).toHaveLength(1)
-    await finish(codex[0], 'Streaming.\nSTATUS: done')
+    // The lead says a line about the passed phase while the next one runs.
     await until(() => texts(claude[0]).length === 2)
+    expect(texts(claude[0]).at(-1)).toContain('Phase 1 of 2 passed its checks, and phase 2 has already started')
+    await finish(claude[0], 'Phase 1 added the cursor.')
+    await finish(codex[0], 'Streaming.\nSTATUS: done')
+    await until(() => texts(claude[0]).length === 3)
     expect(texts(claude[0]).at(-1)).toContain('All 2 phases reported done')
     // Each phase's work is tagged with its own delegation, so each card shows only its own items.
     const [one, two] = chat.state().delegations.map((delegation) => delegation.id)
@@ -628,8 +631,32 @@ describe('delegation', () => {
     chat.handleTool('claude', 'delegate', { to: 'codex', task: 'x', context: CONTEXT })
     chat.cancelDelegation(chat.state().delegations[0].id)
     await finish(claude[0], 'ok')
-    expect(chat.state().delegations[0].status).toBe('stopped')
+    expect(chat.state().delegations).toHaveLength(0)
     expect(codex).toHaveLength(0)
+  })
+
+  it('discards the rest of a plan that stopped at a failed phase', async () => {
+    await chat.send('build')
+    await tick()
+    chat.handleTool('claude', 'delegate', { to: 'implement', task: 'Fix', context: CONTEXT, phases: [{ task: 'Phase 1: One' }, { task: 'Phase 2 - Two' }, { task: 'Three' }] })
+    expect(chat.state().delegations.map((delegation) => delegation.task)).toEqual(['One', 'Two', 'Three'])
+    await finish(claude[0], 'handing over')
+    await finish(codex[0], 'STATUS: blocked no access')
+    await until(() => texts(claude[0]).length === 2)
+    chat.cancelDelegation(chat.state().delegations[1].id, true)
+    expect(chat.state().delegations.map((delegation) => delegation.task)).toEqual(['One'])
+  })
+
+  it("delivers the lead's message to a working delegate at once, marked as the lead's", async () => {
+    await chat.send('build')
+    await tick()
+    chat.handleTool('claude', 'delegate', { to: 'codex', task: 'Make it', context: CONTEXT })
+    await finish(claude[0], 'handing over')
+    await until(() => (codex[0]?.prompts.length ?? 0) > 0)
+    expect(texts(codex[0])[0]).toContain('reply first with one short line')
+    expect(chat.handleTool('claude', 'message_delegate', { agent: 'codex', text: 'skip the docs' })).toContain('will see it now')
+    await until(() => codex[0].steers.length > 0)
+    expect(JSON.stringify(codex[0].steers[0])).toContain('Message from claude (the lead): skip the docs')
   })
 
   it('lets the user answer a delegate in place of the lead', async () => {

@@ -13,7 +13,7 @@ import { MODES } from '../components/mode-picker'
 import { editInComposer } from '../composer/edit-bus'
 import { useApprovalKeys } from '../items/approval-card'
 import { useNow } from '../use-now'
-import { inCard, placeCards } from './cards'
+import { inCard, marker, phaseTitle, placeCards, sender, threadMessage, threadParts, type ThreadMessage, userText } from './cards'
 import { ItemView } from '../items/item-view'
 import type { ChatState } from '../state'
 
@@ -27,26 +27,34 @@ function roleOf(group: GroupState, agent: string): string {
   return [agent === group.lead ? 'Lead' : undefined, ...roles].filter(Boolean).join(' · ')
 }
 
-function userText(entry: TimelineItem): string {
-  return entry.item.kind === 'message' && entry.item.role === 'user' ? entry.item.parts.map((part) => ('text' in part ? part.text : '')).join(' ') : ''
-}
-
-/** Messages Canopy sent between agents. Handoffs and check-ins show as a band; reports and answers show on the card. */
-function marker(entry: TimelineItem): 'handoff' | 'hidden' | 'checkin' | undefined {
-  const text = userText(entry)
-  if (!text) return undefined
-  if (text.startsWith('You are ') && text.includes('delegated this by')) return 'handoff'
-  if (text.startsWith('Report from ') || text.startsWith('The lead answered') || text.startsWith('The user answered')) return 'hidden'
-  if (text.startsWith('The background work you started') || text.startsWith('Canopy restarted') || text.startsWith('You said you would hand this off')) return 'checkin'
-  return undefined
-}
-
 const CHANGE: Record<string, string> = { A: 'new', M: 'changed', D: 'deleted', R: 'renamed' }
 
 /** Git's `A\tpath` as `path (new)`. */
 function fileChange(row: string): string {
   const [status, ...paths] = row.split('\t')
   return `${paths.join(' → ')} (${CHANGE[status[0]] ?? status})`
+}
+
+/** The working or waiting card for an agent, which shows messages to it. */
+function liveCardFor(group: GroupState, agent: string): Delegation | undefined {
+  return group.delegations.find((delegation) => delegation.agent === agent && ['running', 'settling', 'queued'].includes(delegation.status))
+}
+
+/** Messages still waiting for a delegate, from the user or the lead. */
+function pendingFor(group: GroupState, delegation: Delegation): { id: string; from: string; text: string }[] {
+  if (liveCardFor(group, delegation.agent) !== delegation) return []
+  return group.queue.flatMap((message) => {
+    if (message.target !== delegation.agent || message.reportOf || (message.delegation && message.delegation !== delegation.id)) return []
+    const { from, text, lead } = sender(message.text, delegation.agent)
+    return message.internal && !lead ? [] : [{ id: message.id, from, text }]
+  })
+}
+
+/** The line above a card: who it belongs to when work starts, or that the phase before it passed. */
+function startBand(group: GroupState, delegation: Delegation): string {
+  const before = delegation.phase && delegation.phase > 1 ? group.delegations.find((candidate) => candidate.series === delegation.series && candidate.phase === (delegation.phase ?? 0) - 1) : undefined
+  if (before?.status === 'done') return `✓ Phase ${before.phase} of ${delegation.phases} done and checked · phase ${delegation.phase} ${delegation.status === 'planned' ? 'is next' : 'started'}`
+  return delegation.role ? `Roster: ${ROLE_LABEL[delegation.role]} belongs to ${name(delegation.agent)}. ${name(delegation.lead)} delegated it.` : `${name(delegation.lead)} handed this to ${name(delegation.agent)}.`
 }
 
 function Band({ tone = 'band', action, children }: { tone?: 'band' | 'warning'; action?: ReactNode; children: ReactNode }) {
@@ -170,8 +178,15 @@ function cardState(group: GroupState, delegation: Delegation, items: TimelineIte
       const activity = group.members.find((member) => member.agent === delegation.agent)?.activity || 'Working'
       return { text: activity, time: elapsed(delegation.startedAt, now), tone: 'text-info', mark: 'spin', actions: [] }
     }
-    case 'planned':
-      return { text: `Starts when phase ${(delegation.phase ?? 2) - 1} is done and checked`, tone: 'text-muted-foreground', mark: 'wait', actions: [] }
+    case 'planned': {
+      const series = group.delegations.filter((candidate) => candidate.series === delegation.series)
+      const before = series.find((candidate) => candidate.phase === (delegation.phase ?? 2) - 1)
+      const held = before && !['planned', 'queued', 'running', 'settling', 'done'].includes(before.status)
+      const later = series.filter((candidate) => candidate.status === 'planned' && (candidate.phase ?? 0) >= (delegation.phase ?? 0)).length
+      const actions: CardAction[] = [{ label: 'Discard', run: () => send({ type: 'cancelDelegation', id }) }, ...(later > 1 ? [{ label: 'Discard the rest of the plan', run: () => send({ type: 'cancelDelegation', id, restOfPlan: true }) }] : [])]
+      if (held) return { text: `On hold: phase ${before.phase} did not pass`, tone: 'text-warning', mark: 'wait', actions }
+      return { text: `Starts when phase ${(delegation.phase ?? 2) - 1} is done and checked`, tone: 'text-muted-foreground', mark: 'wait', actions }
+    }
     case 'queued':
       if (delegation.resuming) return { text: 'Resuming after reload · session restored', tone: 'text-info', mark: 'wait', actions: [] }
       return {
@@ -263,7 +278,56 @@ function CardMode({ group, agent }: { group: GroupState; agent: string }) {
   )
 }
 
-function DelegateCard({ group, delegation, items, selected, onSelect }: { group: GroupState; delegation: Delegation; items: TimelineItem[]; selected: boolean; onSelect: () => void }) {
+/** Messages to a delegate while it works, each with whether it got there and the delegate's answer. */
+function Thread({ agent, thread, pending, live }: { agent: string; thread: ThreadMessage[]; pending: { id: string; from: string; text: string }[]; live: boolean }) {
+  const [text, setText] = useState('')
+  if (thread.length === 0 && pending.length === 0 && !live) return null
+  const who = (from: string) => (from === 'user' ? 'You' : name(from))
+  return (
+    <div className="mx-3 mt-2 flex flex-col gap-1.5 border-t border-control pt-2 text-xs">
+      {thread.map((message) => (
+        <div key={message.key}>
+          <div className="flex items-baseline gap-2">
+            <span className="shrink-0 font-semibold">{who(message.from)} → {name(agent)}</span>
+            <span className="min-w-0 flex-1 whitespace-pre-wrap">{message.text}</span>
+            <span className={`shrink-0 ${message.seen ? 'text-success' : 'text-muted-foreground'}`}>{message.seen ? '✓ seen' : 'sent'}</span>
+          </div>
+          {message.reply ? (
+            <div className="mt-0.5 flex items-baseline gap-2 text-muted-foreground">
+              <span className="shrink-0 font-semibold">{name(agent)}</span>
+              <span className="min-w-0 flex-1">{message.reply}</span>
+            </div>
+          ) : null}
+        </div>
+      ))}
+      {pending.map((message) => (
+        <div key={message.id} className="flex items-baseline gap-2 opacity-70">
+          <span className="shrink-0 font-semibold">{who(message.from)} → {name(agent)}</span>
+          <span className="min-w-0 flex-1 whitespace-pre-wrap">{message.text}</span>
+          <span className="shrink-0 text-muted-foreground">waiting</span>
+        </div>
+      ))}
+      {live ? (
+        <form
+          className="flex gap-1.5"
+          onSubmit={(event) => {
+            event.preventDefault()
+            if (!text.trim()) return
+            send({ type: 'groupSend', text: `@${agent} ${text.trim()}` })
+            setText('')
+          }}
+        >
+          <input aria-label={`Message ${name(agent)}`} placeholder={`Message ${name(agent)} while it works`} className="h-8 min-w-0 flex-1 rounded-md bg-page px-2.5" value={text} onChange={(event) => setText(event.target.value)} />
+          <button type="submit" className="h-8 rounded-md bg-control px-2.5 font-semibold">
+            Send
+          </button>
+        </form>
+      ) : null}
+    </div>
+  )
+}
+
+function DelegateCard({ group, delegation, items, thread, selected, onSelect }: { group: GroupState; delegation: Delegation; items: TimelineItem[]; thread: ThreadMessage[]; selected: boolean; onSelect: () => void }) {
   const [open, setOpen] = useState(false)
   const [full, setFull] = useState(false)
   const [answering, setAnswering] = useState(false)
@@ -286,8 +350,7 @@ function DelegateCard({ group, delegation, items, selected, onSelect }: { group:
         <span className="min-w-0 flex-1">
           <span className="block truncate font-semibold">
             {name(delegation.agent)}
-            {delegation.role ? ` · ${ROLE_LABEL[delegation.role]}` : ''}: {delegation.phase ? `Phase ${delegation.phase} of ${delegation.phases}: ` : ''}
-            {delegation.task}
+            {delegation.role ? ` · ${ROLE_LABEL[delegation.role]}` : ''}: {delegation.phase ? `Phase ${delegation.phase} of ${delegation.phases}: ${phaseTitle(delegation.task)}` : delegation.task}
           </span>
           {/* Screen readers hear the state, not the time ticking. */}
           <span className={`mt-0.5 block truncate text-xs font-medium ${state.tone}`}>
@@ -307,6 +370,7 @@ function DelegateCard({ group, delegation, items, selected, onSelect }: { group:
                 <ItemView item={item} />
               </div>
             ))}
+          <Thread agent={delegation.agent} thread={thread} pending={pendingFor(group, delegation)} live={live} />
           {live ? (
             <div className="flex items-center gap-2 px-3 py-2 text-xs text-muted-foreground">
               <span>@{delegation.agent} to redirect</span>
@@ -516,14 +580,14 @@ export function GroupView({ state }: { state: ChatState }) {
   const items = state.groupItems
   const [selected, setSelected] = useState<string>()
   useApprovalKeys(items.map(({ item }) => item))
-  const { own, anchors } = useMemo(() => placeCards(items), [items])
+  const { own, threads, anchors } = useMemo(() => placeCards(items), [items])
   const shown = group.delegations.find((delegation) => delegation.id === selected) ?? group.delegations.find((delegation) => delegation.status === 'running' || delegation.status === 'settling') ?? group.delegations.at(-1)
   let previous: string | undefined
   // Cards not started yet go at the end.
   const placed = new Set<string>()
   const card = (delegation: Delegation) => (
     <Fragment key={delegation.id}>
-      <DelegateCard group={group} delegation={delegation} items={own.get(delegation.id) ?? []} selected={delegation.id === selected} onSelect={() => setSelected(delegation.id)} />
+      <DelegateCard group={group} delegation={delegation} items={own.get(delegation.id) ?? []} thread={threads.get(delegation.id) ?? []} selected={delegation.id === selected} onSelect={() => setSelected(delegation.id)} />
       {(delegation.answers ?? []).map((answer) => (
         <Band key={answer.question + answer.answer} action={<BandButton onClick={() => compose(`@${delegation.agent} `)}>Change answer</BandButton>}>
           {name(delegation.agent)} asked: {answer.question} {answer.by === 'user' ? 'You' : name(answer.by)} answered: {answer.answer}
@@ -538,7 +602,7 @@ export function GroupView({ state }: { state: ChatState }) {
       placed.add(id)
       return (
         <Fragment key={`card:${id}`}>
-          {(delegation.phase ?? 1) === 1 ? <Band>{delegation.role ? `Roster: ${ROLE_LABEL[delegation.role]} belongs to ${name(delegation.agent)}. ${name(delegation.lead)} delegated it.` : `${name(delegation.lead)} handed this to ${name(delegation.agent)}.`}</Band> : null}
+          <Band>{startBand(group, delegation)}</Band>
           {card(delegation)}
         </Fragment>
       )
@@ -549,6 +613,16 @@ export function GroupView({ state }: { state: ChatState }) {
     if (kind === 'checkin') {
       previous = undefined
       return <Band>Canopy checked in with {name(entry.agent)}.</Band>
+    }
+    if (threadMessage(entry)) {
+      // The message itself is in the delegate's card; the conversation keeps one line, so the order stays readable.
+      const { from, text } = threadParts(entry)
+      previous = undefined
+      return (
+        <div className="ml-8 truncate text-xs text-muted-foreground">
+          {from === 'user' ? 'You' : name(from)} → {name(entry.agent)}: {text}
+        </div>
+      )
     }
     if (entry.item.kind === 'turn' || inCard(entry)) return null
     const isUser = entry.item.kind === 'message' && entry.item.role === 'user'
@@ -625,7 +699,7 @@ export function GroupView({ state }: { state: ChatState }) {
                     </div>
                   ))}
                 {group.queue
-                  .filter((message) => !message.internal)
+                  .filter((message) => !message.internal && !liveCardFor(group, message.target))
                   .map((message) => (
                     <div key={message.id} className="ml-auto max-w-[min(100%,52rem)] min-w-0 opacity-70">
                       <div className="mb-1 text-right text-xs text-muted-foreground">

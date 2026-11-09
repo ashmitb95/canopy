@@ -96,6 +96,9 @@ export function showcaseSteps(): Step[] {
   said(3700, 'codex', 'c-m1', 'Starting from the plan: the boost goes in ranker.ts, scoring only.', 'p1')
   tool(4100, 'codex', 'c-t1', 'Read search/ranker.ts', 'read', 'done', 'p1')
   tool(4400, 'codex', 'c-t2', 'Read search/score.ts', 'read', 'done', 'p1')
+  // A message to the delegate mid-task: it lands on the card, Codex sees it, and answers in a line.
+  item(4500, 'codex', { kind: 'message', id: 'c-u1', role: 'user', parts: [{ type: 'text', text: '@codex keep the boost under 2x' }] }, 'p1')
+  said(4750, 'codex', 'c-m1b', 'On it: capping the boost at 1.5x.', 'p1')
   state(4800, 'codex', 'edit ranker.ts', [{ ...p1, status: 'running', startedAt: s1 }, p2])
   tool(4800, 'codex', 'c-t3', 'Edit search/ranker.ts', 'edit', 'done', 'p1')
   tool(5200, 'codex', 'c-t4', 'Edit search/score.ts', 'edit', 'done', 'p1')
@@ -110,6 +113,8 @@ export function showcaseSteps(): Step[] {
   state(7400, 'codex', 'read ranker.test.ts', [done1, { ...p2, status: 'running', startedAt: s2 }])
   handoff(7400, 'codex', 'c-h2', 'p2')
   said(7800, 'codex', 'c-m3', "Phase 1's boost is in. Adding the test next.", 'p2')
+  // The lead says a line about the passed phase while the next one runs.
+  said(8000, 'claude', 'l-m1b', 'Phase 1 is in and checked: recent edits now score up to 1.5x higher. Codex is adding the test.')
   tool(8200, 'codex', 'c-t6', 'Read search/ranker.test.ts', 'read', 'done', 'p2')
   tool(8600, 'codex', 'c-t7', 'Edit search/ranker.test.ts', 'edit', 'done', 'p2')
   const approval = (resolved?: string): SessionItem => ({

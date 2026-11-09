@@ -336,7 +336,7 @@ export class ChatSurfaces
         chat.resumeDelegation(message.id)
         return true
       case 'cancelDelegation':
-        chat.cancelDelegation(message.id)
+        chat.cancelDelegation(message.id, message.restOfPlan)
         return true
       case 'stopWaiting':
         chat.stopWaiting(message.id)

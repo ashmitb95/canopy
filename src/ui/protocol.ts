@@ -212,7 +212,7 @@ export type WebviewMessage =
   | { type: 'groupSetLead'; agent: string }
   | { type: 'groupSendNow'; text: string }
   | { type: 'resumeDelegation'; id: string }
-  | { type: 'cancelDelegation'; id: string }
+  | { type: 'cancelDelegation'; id: string; restOfPlan?: boolean }
   | { type: 'stopWaiting'; id: string }
   | { type: 'setMemberMode'; agent: string; mode: PermissionMode }
   | { type: 'setDelegating'; on: boolean }

@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.0.5
+
+- Messages to a working delegate, from you or the lead, show on its card as a thread with who sent them, whether it has seen them, and its one-line reply. A box on the card sends another.
+- The lead's messages reach a working delegate at once, and delegates and the lead answer mid-task messages in a line before carrying on.
+- When a phase passes, the next one starts straight away and the lead says in one line what the phase did.
+- Planned phases can be discarded, one at a time or the rest of the plan. Work that never started leaves the chat; a phase after a failed one shows as on hold.
+- Phase titles no longer repeat the phase number.
+- An agent's own question shows once, with all its options, without a second Canopy copy.
+
 ## 1.0.4
 
 - Delegation is a switch on each chat, off by default. Off, the lead works alone with no roles; on, it hands work out by role. Chats from earlier versions keep delegating.
